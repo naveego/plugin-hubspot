@@ -95,17 +95,48 @@ namespace PluginHubspot.API.Utility
             });
         }
 
+        /// <summary>
+        /// Longest comma-joined property list sent in the read URL's query string. Above this, the
+        /// properties are sent in a POST body via batch/read instead, because a long URL is rejected
+        /// by HubSpot (414 URI Too Long / 431 Request Header Fields Too Large). Tested against HubSpot
+        /// (Dec 2026): a 6,799 char list was accepted, a 13,523 char list returned 431.
+        /// </summary>
+        public const int MaxPropertiesQueryLength = 6000;
+
+        /// <summary>
+        /// Most object ids accepted by one batch/read request
+        /// </summary>
+        public const int BatchReadPageSize = 100;
+
         public virtual async IAsyncEnumerable<Record> ReadRecordsAsync(IApiClient apiClient, Schema schema, bool isDiscoverRead = false)
         {
+            var objectPath = $"{BasePath.TrimEnd('/')}/{AllPath.TrimStart('/')}".TrimEnd('/');
+            var propertyIds = schema.Properties.Select(p => p.Id).ToList();
+            var propertiesQuery = string.Join(",", propertyIds);
+            var useBatchRead = propertiesQuery.Length > MaxPropertiesQueryLength;
+
+            if (useBatchRead)
+            {
+                Logger.Info(
+                    $"Schema {schema.Id} has {propertyIds.Count} properties ({propertiesQuery.Length} chars), reading properties with batch/read");
+            }
+
             var after = "";
-            var hasMore = false;
+            bool hasMore;
 
             do
             {
-                var response = await apiClient.GetAsync(
-                    $"{BasePath.TrimEnd('/')}/{AllPath.TrimStart('/')}?limit=100&properties={string.Join(",",schema.Properties.Select(p => p.Id))}{(string.IsNullOrWhiteSpace(after) ? "" : $"&after={after}")}");
+                // when using batch read, list only ids here: the full property list goes in the batch/read body
+                var listPath = useBatchRead
+                    ? $"{objectPath}?limit={BatchReadPageSize}"
+                    : $"{objectPath}?limit=100&properties={propertiesQuery}";
+                if (!string.IsNullOrWhiteSpace(after))
+                {
+                    listPath += $"&after={after}";
+                }
 
-                response.EnsureSuccessStatusCode();
+                var response = await apiClient.GetAsync(listPath);
+                await EnsureSuccessAsync(response, "read");
 
                 var objectResponseWrapper =
                     JsonConvert.DeserializeObject<ObjectResponseWrapper>(await response.Content.ReadAsStringAsync());
@@ -113,35 +144,96 @@ namespace PluginHubspot.API.Utility
                 after = objectResponseWrapper?.Paging?.Next?.After ?? "";
                 hasMore = !string.IsNullOrWhiteSpace(after);
 
-                if (objectResponseWrapper?.Results.Count == 0)
+                var results = objectResponseWrapper?.Results ?? new List<ObjectResponse>();
+                if (results.Count == 0)
                 {
                     yield break;
                 }
 
-                foreach (var objectResponse in objectResponseWrapper?.Results)
+                if (useBatchRead)
                 {
-                    var recordMap = new Dictionary<string, object>();
+                    results = await BatchReadAsync(apiClient, objectPath, results.Select(r => r.Id).ToList(),
+                        propertyIds);
+                }
 
-                    foreach (var objectProperty in objectResponse.Properties)
-                    {
-                        try
-                        {
-                            recordMap[objectProperty.Key] = objectProperty.Value.ToString() ?? "";
-                        }
-                        catch
-                        {
-                            recordMap[objectProperty.Key] = "";
-                        }
-                        
-                    }
-
-                    yield return new Record
-                    {
-                        Action = Record.Types.Action.Upsert,
-                        DataJson = JsonConvert.SerializeObject(recordMap)
-                    };
+                foreach (var objectResponse in results)
+                {
+                    yield return ToRecord(objectResponse);
                 }
             } while (hasMore);
+        }
+
+        /// <summary>
+        /// Reads the given properties for the given object ids with one POST to batch/read, and returns
+        /// the objects in the order of the ids given.
+        /// </summary>
+        private static async Task<List<ObjectResponse>> BatchReadAsync(IApiClient apiClient, string objectPath,
+            List<string> ids, List<string> propertyIds)
+        {
+            var body = new StringContent(
+                JsonConvert.SerializeObject(new
+                {
+                    properties = propertyIds,
+                    inputs = ids.Select(id => new { id })
+                }),
+                Encoding.UTF8,
+                "application/json"
+            );
+
+            var response = await apiClient.PostAsync($"{objectPath}/batch/read", body);
+            await EnsureSuccessAsync(response, "batch read");
+
+            var batchResponse =
+                JsonConvert.DeserializeObject<ObjectResponseWrapper>(await response.Content.ReadAsStringAsync());
+            var byId = (batchResponse?.Results ?? new List<ObjectResponse>())
+                .Where(r => r.Id != null)
+                .GroupBy(r => r.Id)
+                .ToDictionary(g => g.Key, g => g.First());
+
+            // batch/read does not guarantee result order, so restore the order of the list page.
+            // An object deleted between the list and the batch read is missing from the response: skip it.
+            var ordered = new List<ObjectResponse>();
+            foreach (var id in ids)
+            {
+                if (byId.TryGetValue(id, out var objectResponse))
+                {
+                    ordered.Add(objectResponse);
+                }
+                else
+                {
+                    Logger.Info($"Object {id} was listed but not returned by batch/read, skipping it");
+                }
+            }
+
+            return ordered;
+        }
+
+        private static Record ToRecord(ObjectResponse objectResponse)
+        {
+            var recordMap = new Dictionary<string, object>();
+
+            foreach (var objectProperty in objectResponse.Properties ?? new Dictionary<string, object>())
+            {
+                recordMap[objectProperty.Key] = objectProperty.Value?.ToString() ?? "";
+            }
+
+            return new Record
+            {
+                Action = Record.Types.Action.Upsert,
+                DataJson = JsonConvert.SerializeObject(recordMap)
+            };
+        }
+
+        private static async Task EnsureSuccessAsync(HttpResponseMessage response, string operation)
+        {
+            if (response.IsSuccessStatusCode)
+            {
+                return;
+            }
+
+            var body = await response.Content.ReadAsStringAsync();
+            throw new HttpRequestException(
+                $"HubSpot {operation} request failed: {(int) response.StatusCode} ({response.ReasonPhrase}). {body}");
         }
 
         public virtual async Task<string> WriteRecordAsync(IApiClient apiClient, Schema schema, Record record,
