@@ -56,12 +56,15 @@ namespace PluginHubspot.API.Factory
                     new KeyValuePair<string, string>("redirect_uri", Settings.RedirectUri)
                 };
 
-                var body = new FormUrlEncodedContent(formData);
-                    
-                var client = Client;
-                client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-            
-                var response = await Client.PostAsync(AuthUrl, body);
+                // set Accept on this request only: the HttpClient is shared for the life of the plugin,
+                // so adding to DefaultRequestHeaders would grow the header on every token refresh
+                var request = new HttpRequestMessage(HttpMethod.Post, AuthUrl)
+                {
+                    Content = new FormUrlEncodedContent(formData)
+                };
+                request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+
+                var response = await Client.SendAsync(request);
                 response.EnsureSuccessStatusCode();
                     
                 var content = JsonConvert.DeserializeObject<TokenResponse>(await response.Content.ReadAsStringAsync());
